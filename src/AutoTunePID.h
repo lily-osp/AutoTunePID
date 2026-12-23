@@ -126,12 +126,15 @@ public:
     /**
      * @brief Configures anti-windup protection.
      * @param enable Whether to enable protection.
-     * @param threshold Integral limit factor (default: 0.8).
+     * @param threshold Fraction of the output span that Ki * integral may reach while the
+     *        output is saturated (default: 0.8). 0 stops integrating as soon as it saturates.
      */
     void enableAntiWindup(bool enable, float threshold = 0.8f);
 
     /**
      * @brief Switches the controller's operational mode.
+     * @details To tune a cooling (reverse-acting) process, select Reverse first and then
+     *          Tune. The controller returns to Reverse when tuning completes.
      * @param mode The desired operational mode.
      */
     void setOperationalMode(OperationalMode mode);
@@ -215,7 +218,7 @@ public:
 private:
     // PID Internal Computation
     void computePID();
-    void applyAntiWindup();
+    void applyAntiWindup(float previousIntegral);
     float computeFilteredValue(float input, float& filteredValue, float alpha) const;
 
     // Auto-tuning Internal Methods
@@ -258,7 +261,7 @@ private:
 
     // Safety and Filtering
     bool _antiWindupEnabled;        /**< Flag for anti-windup status */
-    float _integralWindupThreshold; /**< Limit for integral term */
+    float _integralWindupThreshold; /**< Limit for Ki * integral while saturated (output units) */
 
     // Tuning Metrics
     uint32_t _lastUpdate;    /**< Millis() of last update */

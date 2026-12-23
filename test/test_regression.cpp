@@ -1,0 +1,334 @@
+// Host-side regression tests for AutoTunePID. Public API only; run with test/run.sh.
+#include "Arduino.h"
+#include "AutoTunePID.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <deque>
+#include <vector>
+
+uint32_t g_simMillis = 1000U;
+
+using atp::AutoTunePID;
+using atp::OperationalMode;
+using atp::OscillationMode;
+using atp::TuningMethod;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool ok, const char* what, double got, double want, double tol)
+{
+    ++g_checks;
+    if (!ok) { ++g_failures; }
+    std::printf("  %s %-58s got %10.3f  want %10.3f +/- %.3f\n", ok ? "ok  " : "FAIL", what, got, want, tol);
+}
+
+void near(const char* what, double got, double want, double tol)
+{
+    check(std::fabs(got - want) <= tol, what, got, want, tol); // NaN fails
+}
+
+void section(const char* name) { std::printf("%s\n", name); }
+
+// n equal first-order lags (time constant T), gain K, dead time L, ambient offset.
+// Integrated at 1 ms; the controller runs every 100 ms.
+class Plant {
+public:
+    Plant(double K, double T, int n, double L = 0.0, double ambient = 0.0)
+        : _K(K), _T(T), _ambient(ambient), _x(n, 0.0), _delay(static_cast<size_t>(L * 1000.0 + 0.5), 0.0) {}
+    double y() const { return _x.back() + _ambient; }
+    void settleAt(double y) { std::fill(_x.begin(), _x.end(), y - _ambient); std::fill(_delay.begin(), _delay.end(), (y - _ambient) / _K); }
+    void step(double u)
+    {
+        for (int i = 0; i < 100; ++i) {
+            _delay.push_back(u);
+            double in = _K * _delay.front();
+            _delay.pop_front();
+            for (double& x : _x) {
+                const double old = x;
+                x += 0.001 * (in - x) / _T;
+                in = old;
+            }
+        }
+    }
+
+private:
+    double _K, _T, _ambient;
+    std::vector<double> _x;
+    std::deque<double> _delay;
+};
+
+void tick(AutoTunePID& pid, Plant& plant)
+{
+    g_simMillis += 100U;
+    pid.update(static_cast<float>(plant.y()));
+    plant.step(pid.getOutput());
+}
+
+// Runs until tuning ends; false if it never does (2 simulated hours).
+bool tune(AutoTunePID& pid, Plant& plant)
+{
+    for (int i = 0; i < 72000; ++i) {
+        tick(pid, plant);
+        if (pid.getOperationalMode() != OperationalMode::Tune) { return true; }
+    }
+    return false;
+}
+
+// Exact ultimate gain/period: phase of the open loop reaches -180 degrees.
+void ultimate(double K, double T, int n, double L, double& Ku, double& Tu)
+{
+    double lo = 1e-6, hi = 1e3;
+    for (int i = 0; i < 200; ++i) {
+        const double w = 0.5 * (lo + hi);
+        ((n * std::atan(w * T) + w * L < M_PI) ? lo : hi) = w;
+    }
+    Ku = std::pow(1.0 + lo * lo * T * T, n / 2.0) / K;
+    Tu = 2.0 * M_PI / lo;
+}
+
+double meanTail(AutoTunePID& pid, Plant& plant, int ticks = 20000, int tail = 1000)
+{
+    double sum = 0.0;
+    for (int i = 0; i < ticks; ++i) {
+        tick(pid, plant);
+        if (i >= ticks - tail) { sum += plant.y(); }
+    }
+    return sum / tail;
+}
+
+// ---------------------------------------------------------------------------
+
+void testUltimateGain()
+{
+    section("[1] relay test: ultimate gain");
+    double Ku, Tu;
+
+    ultimate(1.0, 10.0, 3, 0.0, Ku, Tu);
+    for (int steps : { 10, 20, 200 }) {
+        AutoTunePID pid(0.0f, 255.0f);
+        pid.setSetpoint(127.5f);
+        pid.setOscillationSteps(steps);
+        pid.setOperationalMode(OperationalMode::Tune);
+        Plant plant(1.0, 10.0, 3);
+        tune(pid, plant);
+        near("three lags: Ku", pid.getKu(), Ku, 0.15 * Ku);
+        near("three lags: Tu", pid.getTu(), Tu, 0.05 * Tu);
+        near("three lags: Kp = 0.6 Ku (ZN)", pid.getKp(), 0.6 * pid.getKu(), 1e-3);
+    }
+
+    // The describing function 4d/(pi a) itself underestimates Ku by ~18% on this plant.
+    ultimate(1.0, 20.0, 1, 5.0, Ku, Tu);
+    AutoTunePID pid(0.0f, 255.0f);
+    pid.setSetpoint(127.5f);
+    pid.setOperationalMode(OperationalMode::Tune);
+    Plant plant(1.0, 20.0, 1, 5.0);
+    tune(pid, plant);
+    near("lag + dead time: Ku", pid.getKu(), Ku, 0.25 * Ku);
+
+    // With hysteresis: compare with 4d/(pi a) from an amplitude measured here.
+    AutoTunePID hyst(0.0f, 255.0f);
+    hyst.setSetpoint(127.5f);
+    hyst.setTuningHysteresis(10.0f);
+    hyst.setOscillationSteps(100);
+    hyst.setOperationalMode(OperationalMode::Tune);
+    Plant p(1.0, 10.0, 3);
+    std::vector<double> y;
+    while (hyst.getOperationalMode() == OperationalMode::Tune && y.size() < 72000U) {
+        y.push_back(p.y());
+        tick(hyst, p);
+    }
+    const auto mm = std::minmax_element(y.end() - 1000, y.end());
+    const double expected = 4.0 * 127.5 / (M_PI * 0.5 * (*mm.second - *mm.first));
+    near("hysteresis 10: Ku = 4d/(pi a)", hyst.getKu(), expected, 0.05 * expected);
+}
+
+void testReverseDerivative()
+{
+    section("[2] Reverse mode mirrors Normal mode, including the D term");
+    for (float kd : { 0.0f, 20.0f, 40.0f }) {
+        AutoTunePID heat(0.0f, 255.0f), cool(0.0f, 255.0f);
+        heat.setManualGains(2.0f, 0.05f, kd);
+        cool.setManualGains(2.0f, 0.05f, kd);
+        heat.setSetpoint(60.0f);
+        cool.setSetpoint(40.0f);
+        cool.setOperationalMode(OperationalMode::Reverse);
+        Plant hot(1.0, 10.0, 3), cold(-1.0, 10.0, 3, 0.0, 100.0);
+        double worst = 0.0;
+        for (int i = 0; i < 6000; ++i) {
+            g_simMillis += 100U;
+            heat.update(static_cast<float>(hot.y()));
+            cool.update(static_cast<float>(cold.y()));
+            hot.step(heat.getOutput());
+            cold.step(cool.getOutput());
+            worst = std::max(worst, std::fabs(hot.y() - (100.0 - cold.y())));
+        }
+        near("max deviation from mirrored response", worst, 0.0, 0.05);
+    }
+
+    // Direction check without a plant: input rising at 10/s needs MORE cooling.
+    AutoTunePID pid(-1000.0f, 1000.0f);
+    pid.setManualGains(0.0f, 0.0f, 2.0f);
+    pid.setOperationalMode(OperationalMode::Reverse);
+    pid.update(50.0f, 0.1f);
+    pid.update(51.0f, 0.1f);
+    near("Reverse D output, input rising 10/s, Kd=2", pid.getOutput(), 20.0, 0.01);
+    pid.setOperationalMode(OperationalMode::Normal);
+    pid.update(52.0f, 0.1f);
+    near("Normal D output, input rising 10/s, Kd=2", pid.getOutput(), -20.0, 0.01);
+}
+
+void testCoolingTune()
+{
+    section("[3] auto-tuning a cooling process");
+    AutoTunePID heat(0.0f, 255.0f, TuningMethod::TyreusLuyben), cool(0.0f, 255.0f, TuningMethod::TyreusLuyben);
+    heat.setSetpoint(60.0f);
+    cool.setSetpoint(40.0f);
+    heat.setOperationalMode(OperationalMode::Tune);
+    cool.setOperationalMode(OperationalMode::Reverse);
+    cool.setOperationalMode(OperationalMode::Tune);
+    Plant hot(1.0, 10.0, 3), cold(-1.0, 10.0, 3, 0.0, 100.0);
+    near("heating: tuning completes", tune(heat, hot), 1.0, 0.0);
+    near("cooling: tuning completes", tune(cool, cold), 1.0, 0.0);
+    near("cooling Ku equals mirrored heating Ku", cool.getKu(), heat.getKu(), 0.01 * heat.getKu());
+    near("cooling Tu equals mirrored heating Tu", cool.getTu(), heat.getTu(), 0.01 * heat.getTu() + 1e-6);
+    near("heating returns to Normal", heat.getOperationalMode() == OperationalMode::Normal, 1.0, 0.0);
+    near("cooling returns to Reverse", cool.getOperationalMode() == OperationalMode::Reverse, 1.0, 0.0);
+    near("cooling loop then holds its setpoint", meanTail(cool, cold), 40.0, 0.5);
+
+    // Starting on the far side of the setpoint must not count the approach as a half-cycle.
+    double Ku, Tu;
+    ultimate(1.0, 10.0, 3, 0.0, Ku, Tu);
+    AutoTunePID above(0.0f, 255.0f);
+    above.setSetpoint(127.5f);
+    above.setOperationalMode(OperationalMode::Tune);
+    Plant p(1.0, 10.0, 3);
+    p.settleAt(250.0);
+    tune(above, p);
+    near("heating started far above setpoint: Ku", above.getKu(), Ku, 0.15 * Ku);
+}
+
+void testInputFilterRange()
+{
+    section("[4] input filter is independent of the output range");
+    // Kp=1, wide output: the output shows what the controller sees.
+    AutoTunePID adc(0.0f, 255.0f);
+    adc.setManualGains(1.0f, 0.0f, 0.0f);
+    adc.enableInputFilter(0.5f);
+    adc.setSetpoint(700.0f);
+    for (int i = 0; i < 100; ++i) { adc.update(600.0f, 0.1f); }
+    near("input 600, setpoint 700, output 0..255", adc.getOutput(), 100.0, 0.01);
+    adc.setSetpoint(500.0f);
+    adc.update(600.0f, 0.1f);
+    near("input 600, setpoint 500: heater off", adc.getOutput(), 0.0, 0.01);
+
+    AutoTunePID freezer(0.0f, 255.0f);
+    freezer.setManualGains(5.0f, 0.0f, 0.0f);
+    freezer.enableInputFilter(0.5f);
+    freezer.setSetpoint(-20.0f);
+    freezer.setOperationalMode(OperationalMode::Reverse);
+    for (int i = 0; i < 100; ++i) { freezer.update(-30.0f, 0.1f); }
+    near("input -30, setpoint -20: cooling off", freezer.getOutput(), 0.0, 0.01);
+
+    // The output filter must still respect the output limits (its state starts at 0).
+    AutoTunePID out(100.0f, 200.0f);
+    out.setManualGains(1.0f, 0.0f, 0.0f);
+    out.enableOutputFilter(0.1f);
+    out.update(0.0f, 0.1f);
+    near("filtered output stays within 100..200", out.getOutput(), 100.0, 0.01);
+}
+
+void testAntiWindup()
+{
+    section("[5] anti-windup: no steady-state offset, bounded overshoot");
+    for (float ki : { 0.05f, 0.2f, 1.0f }) {
+        for (float setpoint : { 150.0f, 240.0f }) { // 240 needs more than 0.8 * span
+            AutoTunePID pid(0.0f, 255.0f);
+            pid.setManualGains(1.0f, ki, 0.0f);
+            pid.setSetpoint(setpoint);
+            Plant plant(1.0, 20.0, 1, ki < 0.5f ? 2.0 : 0.0);
+            near("0..255, default threshold: steady state", meanTail(pid, plant), setpoint, 0.5);
+        }
+    }
+    {
+        AutoTunePID pid(-100.0f, 100.0f);
+        pid.enableAntiWindup(true, 0.0f);
+        pid.setManualGains(1.0f, 0.05f, 0.0f);
+        pid.setSetpoint(-95.0f);
+        Plant plant(1.0, 20.0, 1, 2.0);
+        near("-100..100, threshold 0: steady state", meanTail(pid, plant), -95.0, 0.5);
+    }
+    {
+        AutoTunePID pid(100.0f, 200.0f);
+        pid.setManualGains(1.0f, 0.05f, 0.0f);
+        pid.setSetpoint(190.0f);
+        Plant plant(1.0, 20.0, 1, 2.0);
+        near("100..200: steady state", meanTail(pid, plant), 190.0, 0.5);
+    }
+
+    // Setpoint unreachable for 10 minutes, then reachable: time until the output leaves
+    // saturation shows how much was wound up.
+    auto recovery = [](bool enable, float threshold) {
+        AutoTunePID pid(0.0f, 100.0f);
+        pid.enableAntiWindup(enable, threshold);
+        pid.setManualGains(1.0f, 0.2f, 0.0f);
+        pid.setSetpoint(150.0f);
+        Plant plant(1.0, 5.0, 1);
+        for (int i = 0; i < 6000; ++i) { tick(pid, plant); }
+        pid.setSetpoint(50.0f);
+        int n = 0;
+        do { tick(pid, plant); ++n; } while (pid.getOutput() >= 100.0f && n < 60000);
+        return 0.1 * n;
+    };
+    const double off = recovery(false, 0.8f);
+    check(off > 100.0, "anti-windup off: recovery is slow [s], want >100", off, 100.0, 0.0);
+    near("anti-windup on, threshold 0.8: recovery [s]", recovery(true, 0.8f), 0.0, 1.0);
+    near("anti-windup on, threshold 0.0: recovery [s]", recovery(true, 0.0f), 0.0, 1.0);
+
+    // The threshold decides how much is wound up during a saturated start-up.
+    auto overshoot = [](float threshold) {
+        AutoTunePID pid(0.0f, 255.0f);
+        pid.enableAntiWindup(true, threshold);
+        pid.setManualGains(4.0f, 0.2f, 0.0f);
+        pid.setSetpoint(150.0f);
+        Plant plant(1.0, 20.0, 1, 2.0);
+        double peak = 0.0;
+        for (int i = 0; i < 5000; ++i) { tick(pid, plant); peak = std::max(peak, plant.y()); }
+        return peak - 150.0;
+    };
+    near("threshold 0: no windup overshoot", overshoot(0.0f), 0.0, 0.5);
+    const double loose = overshoot(0.8f);
+    check(loose > 5.0, "threshold 0.8 tolerates more windup, want >5", loose, 5.0, 0.0);
+
+    // An integral wound up while protection was off must be brought back into the output
+    // range as soon as protection is enabled, on both sides.
+    for (float sign : { 1.0f, -1.0f }) {
+        AutoTunePID pid(-100.0f, 100.0f);
+        pid.enableAntiWindup(false);
+        pid.setManualGains(0.0f, 1.0f, 0.0f);
+        pid.setSetpoint(sign * 10.0f);
+        for (int i = 0; i < 1000; ++i) { pid.update(0.0f, 0.1f); } // Ki * integral = 1000
+        pid.enableAntiWindup(true);
+        pid.update(0.0f, 0.1f);
+        pid.setSetpoint(sign * -10.0f);
+        for (int i = 0; i < 10; ++i) { pid.update(0.0f, 0.1f); } // -10 in 1 s
+        near("late enable: contribution cut back to output range", pid.getOutput(), sign * 90.0, 0.1);
+    }
+}
+
+} // namespace
+
+int main()
+{
+    testUltimateGain();
+    testReverseDerivative();
+    testCoolingTune();
+    testInputFilterRange();
+    testAntiWindup();
+    std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

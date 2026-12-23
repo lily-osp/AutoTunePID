@@ -121,7 +121,7 @@ These functions improve stability in systems prone to noise.
 pidController.enableAntiWindup(true, 0.8f); // Enable anti-windup with 80% threshold
 ```
 
-This ensures the integral term is constrained when the output approaches its limits.
+The threshold is a fraction of the output span and applies to the integral contribution (`Ki * integral`, in output units). While the output is saturated, integration stops once the contribution exceeds the threshold. An unsaturated controller can always integrate up to the full output range, so the threshold does not cause a steady-state offset.
 
 ---
 
@@ -213,6 +213,13 @@ pid.setOperationalMode(OperationalMode::Reverse);
 - When `input > setpoint`: Error is **positive** → Cooling activated (positive output)
 - When `input < setpoint`: Error is **negative** → Cooling deactivated
 - When `input = setpoint`: Error is **zero** → Cooling deactivated
+
+To auto-tune a cooling system, select `Reverse` first and then `Tune`. The relay then drives the process in the cooling direction and the controller returns to `Reverse` when tuning completes:
+
+```cpp
+pid.setOperationalMode(OperationalMode::Reverse);
+pid.setOperationalMode(OperationalMode::Tune);
+```
 
 **Example:** Temperature control at 12°C
 - Temp = 15.0°C: Error = 15-12 = +3 → **COOLING ON**
