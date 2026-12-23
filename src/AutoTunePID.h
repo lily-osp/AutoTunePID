@@ -126,12 +126,15 @@ public:
     /**
      * @brief Configures anti-windup protection.
      * @param enable Whether to enable protection.
-     * @param threshold Integral limit factor (default: 0.8).
+     * @param threshold Fraction of the output span that Ki * integral may reach while the
+     *        output is saturated (default: 0.8). 0 stops integrating as soon as it saturates.
      */
     void enableAntiWindup(bool enable, float threshold = 0.8f);
 
     /**
      * @brief Switches the controller's operational mode.
+     * @details To tune a cooling (reverse-acting) process, select Reverse first and then
+     *          Tune. The controller returns to Reverse when tuning completes.
      * @param mode The desired operational mode.
      */
     void setOperationalMode(OperationalMode mode);
@@ -178,10 +181,24 @@ public:
      */
     void setTuningHysteresis(float hysteresis);
 
+    /**
+     * @brief Limits how long auto-tuning may run.
+     * @details If tuning has not completed in time it is aborted: the output is switched off
+     *          (zero, or the limit nearest to zero), the controller goes to Manual mode at that
+     *          output, the previous gains are kept and hasTuningTimedOut() returns true.
+     *          Time is measured with millis() from setOperationalMode(Tune) and is only checked
+     *          inside update(), so this does not replace independent over-temperature protection.
+     * @param seconds Maximum tuning time in seconds. 0 disables the timeout (default).
+     */
+    void setTuningTimeout(float seconds);
+
     // --- Runtime Methods ---
 
     /**
      * @brief Main processing loop for the PID controller (Standard internal timing).
+     * @details Normal, Reverse and Auto modes ignore NaN/Inf measurements: the last output is
+     *          held for up to 1 s, then switched off (zero, or the limit nearest to zero).
+     *          Control resumes with the next valid measurement.
      * @param currentInput The latest process measurement.
      */
     void update(float currentInput);
@@ -209,17 +226,22 @@ public:
     float getSetpoint() const { return _setpoint; }
     /** @return Current operational mode. */
     OperationalMode getOperationalMode() const { return _operationalMode; }
+    /** @return True if the most recent auto-tuning run was aborted by the timeout. */
+    bool hasTuningTimedOut() const { return _tuningTimedOut; }
     /** @return Current lambda parameter. */
     float getLambda() const { return _lambda; }
 
 private:
     // PID Internal Computation
     void computePID();
-    void applyAntiWindup();
+    void applyAntiWindup(float previousIntegral);
+    void handleInvalidInput(float dt);
+    void switchOutputOff();
     float computeFilteredValue(float input, float& filteredValue, float alpha) const;
 
     // Auto-tuning Internal Methods
     void performAutoTune(float currentInput);
+    void abortAutoTune();
     void calculateZieglerNicholsGains();
     void calculateCohenCoonGains();
     void calculateIMCGains();
@@ -255,10 +277,11 @@ private:
     float _derivative;    /**< Current derivative term */
     float _output;        /**< Final computed output */
     float _input;         /**< Last process measurement */
+    float _invalidInputTime; /**< Seconds since the last valid measurement */
 
     // Safety and Filtering
     bool _antiWindupEnabled;        /**< Flag for anti-windup status */
-    float _integralWindupThreshold; /**< Limit for integral term */
+    float _integralWindupThreshold; /**< Limit for Ki * integral while saturated (output units) */
 
     // Tuning Metrics
     uint32_t _lastUpdate;    /**< Millis() of last update */
@@ -274,6 +297,9 @@ private:
     int32_t _halfCycleCount;    /**< Counter for setpoint crossings */
     uint32_t _lastCrossingTime; /**< Timestamp of last crossing */
     float _peakAmplitudeSum;    /**< Sum of amplitudes for averaging */
+    uint32_t _tuneStartTime;    /**< Millis() when Tune mode was entered */
+    uint32_t _tuningTimeout;    /**< Maximum tuning time in ms (0 = disabled) */
+    bool _tuningTimedOut;       /**< Last tuning run was aborted by the timeout */
 
     // Derived Process Parameters
     float _processTimeConstant; /**< Estimated system time constant (T) */
@@ -293,6 +319,7 @@ private:
 
     // Constants
     static constexpr float kPi = 3.14159265f; /**< PI constant for calculations */
+    static constexpr float kInvalidInputHold = 1.0f; /**< Seconds to hold the output without a valid input */
 };
 
 } // namespace atp

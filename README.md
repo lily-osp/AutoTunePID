@@ -143,6 +143,8 @@ void setOperationalMode(OperationalMode mode); // Set the operational mode
 ```cpp
 void setOscillationMode(OscillationMode mode); // Set the oscillation mode for auto-tuning
 void setOscillationSteps(int steps); // Set the number of oscillation steps for auto-tuning
+void setTuningTimeout(float seconds); // Abort auto-tuning after this time (0 = disabled, default)
+bool hasTuningTimedOut(); // True if the last tuning run was aborted by the timeout
 ```
 
 #### Runtime Operations

@@ -35,6 +35,7 @@ AutoTunePID::AutoTunePID(float minOutput, float maxOutput, TuningMethod method)
     , _derivative(0.0f)
     , _output(0.0f)
     , _input(0.0f)
+    , _invalidInputTime(0.0f)
     , _antiWindupEnabled(true)
     , _integralWindupThreshold(0.8f * fabsf(maxOutput - minOutput))
     , _lastUpdate(0U)
@@ -48,6 +49,9 @@ AutoTunePID::AutoTunePID(float minOutput, float maxOutput, TuningMethod method)
     , _halfCycleCount(0)
     , _lastCrossingTime(0U)
     , _peakAmplitudeSum(0.0f)
+    , _tuneStartTime(0U)
+    , _tuningTimeout(0U)
+    , _tuningTimedOut(false)
     , _processTimeConstant(0.0f)
     , _deadTime(0.0f)
     , _integralTime(0.0f)
@@ -145,6 +149,8 @@ void AutoTunePID::setOperationalMode(OperationalMode mode)
         _minInput = FLT_MAX;
         _oscillationPeriod = 0.0f;
         _ultimateGain = 0.0f;
+        _tuneStartTime = millis();
+        _tuningTimedOut = false;
     } else {
         _tuneInProgress = false;
     }
@@ -216,6 +222,20 @@ void AutoTunePID::setTuningHysteresis(float hysteresis)
     }
 }
 
+/** @brief Limits how long auto-tuning may run. */
+void AutoTunePID::setTuningTimeout(float seconds)
+{
+    if (seconds >= 0.0f && isfinite(seconds)) {
+        // Keep the conversion to milliseconds inside uint32_t (about 46 days)
+        const float limited = constrain(seconds, 0.0f, 4.0e6f);
+        _tuningTimeout = static_cast<uint32_t>(limited * 1000.0f);
+        // A tiny positive value must not turn into "disabled"
+        if ((_tuningTimeout == 0U) && (seconds > 0.0f)) {
+            _tuningTimeout = 1U;
+        }
+    }
+}
+
 /** @brief Main update loop with strict timing. */
 void AutoTunePID::update(float currentInput)
 {
@@ -245,8 +265,16 @@ void AutoTunePID::update(float currentInput)
 void AutoTunePID::update(float currentInput, float dt)
 {
     // Guard against division by zero in derivative calculation
-    if (dt < 0.001f) {
+    if (!isfinite(dt) || (dt < 0.001f)) {
         dt = 0.001f;  // Minimum 1ms delta
+    }
+
+    // A single NaN/Inf measurement would otherwise stay in the integral forever
+    const bool closedLoop = (_operationalMode == OperationalMode::Normal)
+        || (_operationalMode == OperationalMode::Reverse) || (_operationalMode == OperationalMode::Auto);
+    if (closedLoop && !isfinite(currentInput)) {
+        handleInvalidInput(dt);
+        return;
     }
 
     // Apply input filtering if enabled
@@ -257,6 +285,11 @@ void AutoTunePID::update(float currentInput, float dt)
 
     // Handle different operational modes
     if (_operationalMode == OperationalMode::Tune) {
+        // Unsigned subtraction stays correct across millis() rollover
+        if ((_tuningTimeout > 0U) && ((millis() - _tuneStartTime) >= _tuningTimeout)) {
+            abortAutoTune();
+            return; // Bypass output filter and slew limit: switch off immediately
+        }
         performAutoTune(currentInput);
     } else if (_operationalMode == OperationalMode::Manual) {
         // High-precision float-based formula for Manual mode
@@ -281,27 +314,36 @@ void AutoTunePID::update(float currentInput, float dt)
         return;
     } else {
         // Normal, Reverse, or Auto PID modes
+        // The last valid sample may be older than dt; it is not finite if the very first
+        // measurement was invalid.
+        const float inputRate = isfinite(_previousInput) ? ((_input - _previousInput) / (dt + _invalidInputTime)) : 0.0f;
+        _invalidInputTime = 0.0f;
+
         if (_operationalMode == OperationalMode::Reverse || (_operationalMode == OperationalMode::Auto && _reverseMode)) {
             _error = _input - _setpoint;
+            // d(error)/dt = +d(input)/dt when the error is input - setpoint
+            _derivative = inputRate;
         } else {
             _error = _setpoint - _input;
+            _derivative = -inputRate;
         }
+        // Differentiating the measurement (not the error) prevents derivative kick
+        // on setpoint changes.
 
         // Numerical integration
+        const float previousIntegral = _integral;
         _integral += _error * dt;
 
-        // Numerical differentiation (Derivative on Measurement)
-        // Using -d(Input)/dt prevents derivative kick on setpoint changes
-        _derivative = -(_input - _previousInput) / dt;
-        
+        applyAntiWindup(previousIntegral);
         computePID();
-        applyAntiWindup();
         _previousInput = _input;
     }
 
     // Apply output filtering if enabled
     if (_outputFilterEnabled && (_operationalMode != OperationalMode::Tune)) {
         _output = computeFilteredValue(_output, _outputFilteredValue, _outputFilterAlpha);
+        _output = constrain(_output, _minOutput, _maxOutput);
+        _outputFilteredValue = _output;
     }
 
     // Apply Slew-Rate Limiting if enabled
@@ -318,6 +360,36 @@ void AutoTunePID::update(float currentInput, float dt)
     
     // Store final output for the next cycle
     _previousOutput = _output;
+}
+
+/** @brief Keeps an invalid measurement out of the controller state. */
+void AutoTunePID::handleInvalidInput(float dt)
+{
+    // Bridge short dropouts with the last output, but never drive a process blindly
+    _invalidInputTime += dt;
+    if (_invalidInputTime >= kInvalidInputHold) {
+        switchOutputOff();
+    }
+}
+
+/** @brief Switches the output off immediately, bypassing output filter and slew limit. */
+void AutoTunePID::switchOutputOff()
+{
+    // "Off" is zero. For ranges without zero it is the nearest limit; for bipolar ranges
+    // the minimum would be full reverse power, not off.
+    _output = constrain(0.0f, _minOutput, _maxOutput);
+    _previousOutput = _output;
+    _outputFilteredValue = _output;
+}
+
+/** @brief Stops a tuning run that did not complete in time; gains are left untouched. */
+void AutoTunePID::abortAutoTune()
+{
+    switchOutputOff();
+    _manualOutput = (100.0f * (_output - _minOutput)) / (_maxOutput - _minOutput);
+    _tuningTimedOut = true;
+    _tuneInProgress = false;
+    _operationalMode = OperationalMode::Manual;
 }
 
 /** @brief Internal auto-tune relay logic. */
@@ -351,6 +423,12 @@ void AutoTunePID::performAutoTune(float currentInput)
         break;
     }
 
+    // First sample: start on the side of the setpoint the process is actually on, so
+    // the approach to the setpoint is never counted as an oscillation half-cycle.
+    if ((_halfCycleCount == 0) && (_maxInput < _minInput)) {
+        _outputState = (currentInput <= _setpoint);
+    }
+
     // Track peaks and valleys
     if (currentInput > _maxInput) { _maxInput = currentInput; }
     if (currentInput < _minInput) { _minInput = currentInput; }
@@ -365,7 +443,9 @@ void AutoTunePID::performAutoTune(float currentInput)
         crossed = true;
     }
 
-    _output = _outputState ? highOutput : lowOutput;
+    // _outputState == true means "drive the input up". For a reverse-acting (cooling)
+    // process that is the LOW output.
+    _output = (_outputState != _reverseMode) ? highOutput : lowOutput;
 
     if (crossed) {
         if (_halfCycleCount > 0) {
@@ -379,8 +459,10 @@ void AutoTunePID::performAutoTune(float currentInput)
                 _oscillationPeriod = 0.1f;  // Fallback minimum period
             }
             
-            // Accumulate amplitude: a = (peak - valley) / 2
-            const float currentAmplitude = (_maxInput - _minInput) / 2.0f;
+            // Extremes are reset at every crossing, so this window spans a single
+            // half-cycle: from one switching threshold (setpoint -/+ hysteresis) to one
+            // peak. Its extent is a + hysteresis, NOT the peak-to-peak value 2a.
+            const float currentAmplitude = (_maxInput - _minInput) - _tuningHysteresis;
             if (currentAmplitude > 0.001f) {
                 _peakAmplitudeSum += currentAmplitude;
             }
@@ -428,7 +510,8 @@ void AutoTunePID::performAutoTune(float currentInput)
             _halfCycleCount = 0;
             _peakAmplitudeSum = 0.0f;
             _tuneInProgress = false;
-            _operationalMode = OperationalMode::Normal;
+            // Resume with the control direction that was tuned
+            _operationalMode = _reverseMode ? OperationalMode::Reverse : OperationalMode::Normal;
         }
     }
 }
@@ -531,11 +614,42 @@ void AutoTunePID::computePID()
     _output = constrain(_output, _minOutput, _maxOutput);
 }
 
-/** @brief Prevents integral windup based on threshold. */
-void AutoTunePID::applyAntiWindup()
+/**
+ * @brief Prevents integral windup.
+ * @details All limits apply to the integral CONTRIBUTION (Ki * integral, output units).
+ * 1. While the output is saturated and the error pushes it further into saturation,
+ *    integration stops once the contribution exceeds the threshold.
+ * 2. The contribution never exceeds the output range itself.
+ * An unsaturated controller can therefore always integrate up to the bias it needs.
+ */
+void AutoTunePID::applyAntiWindup(float previousIntegral)
 {
-    if (_antiWindupEnabled && (fabsf(_integral) > _integralWindupThreshold)) {
-        _integral = constrain(_integral, -_integralWindupThreshold, _integralWindupThreshold);
+    if (!_antiWindupEnabled) {
+        return;
+    }
+
+    // Without integral action there is nothing to accumulate
+    if (_ki == 0.0f) {
+        _integral = previousIntegral;
+        return;
+    }
+
+    const float unsaturated = (_kp * _error) + (_ki * _integral) + (_kd * _derivative);
+    const float push = _ki * _error;
+    const bool windingUp = ((unsaturated > _maxOutput) && (push > 0.0f) && ((_ki * _integral) > _integralWindupThreshold))
+        || ((unsaturated < _minOutput) && (push < 0.0f) && ((_ki * _integral) < -_integralWindupThreshold));
+    if (windingUp) {
+        _integral = previousIntegral;
+    }
+
+    // Zero is always allowed so that an output range such as 100..200 can start from rest
+    const float lowest = (_minOutput < 0.0f) ? _minOutput : 0.0f;
+    const float highest = (_maxOutput > 0.0f) ? _maxOutput : 0.0f;
+    const float contribution = _ki * _integral;
+    if (contribution > highest) {
+        _integral = highest / _ki;
+    } else if (contribution < lowest) {
+        _integral = lowest / _ki;
     }
 }
 
@@ -551,11 +665,10 @@ float AutoTunePID::computeFilteredValue(float input, float& filteredValue, float
     const float safeAlpha = constrain(alpha, 0.0f, 1.0f);
 
     // Exponential moving average formula
+    // Not clamped here: this filter also serves the input, whose units and range are
+    // unrelated to the output limits.
     filteredValue = (safeAlpha * input) + ((1.0f - safeAlpha) * filteredValue);
-    
-    // Clamp filter output to prevented numerical overflow and maintain consistency with output range
-    filteredValue = constrain(filteredValue, _minOutput, _maxOutput);
-    
+
     return filteredValue;
 }
 

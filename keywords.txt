@@ -54,6 +54,8 @@ getTu	KEYWORD2
 getSetpoint	KEYWORD2
 getOperationalMode	KEYWORD2
 getLambda	KEYWORD2
+setTuningTimeout	KEYWORD2
+hasTuningTimedOut	KEYWORD2
 
 # Constants (backward compatibility)
 ZieglerNichols	LITERAL1

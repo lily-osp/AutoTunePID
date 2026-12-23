@@ -121,7 +121,7 @@ These functions improve stability in systems prone to noise.
 pidController.enableAntiWindup(true, 0.8f); // Enable anti-windup with 80% threshold
 ```
 
-This ensures the integral term is constrained when the output approaches its limits.
+The threshold is a fraction of the output span and applies to the integral contribution (`Ki * integral`, in output units). While the output is saturated, integration stops once the contribution exceeds the threshold. An unsaturated controller can always integrate up to the full output range, so the threshold does not cause a steady-state offset.
 
 ---
 
@@ -173,6 +173,18 @@ This prints the current PID parameters to the Serial Monitor.
 
 ---
 
+## Invalid Measurements
+
+In **Normal**, **Reverse** and **Auto** modes, `NaN` and infinite measurements are ignored so that they cannot corrupt the controller:
+
+- Up to 1 second: the last output is held.
+- From 1 second: the output is switched off (zero, or the limit nearest to zero if the range does not include it).
+- The next valid measurement resumes control with the integral term kept.
+
+Make sure that "output off" is a safe state for your process, and raise an alarm in your own code if a sensor fails permanently. A sensor that fails with a plausible number (for example 0 or full scale) cannot be detected this way. In **Tune** mode, use `setTuningTimeout()`.
+
+---
+
 ## Auto-Tuning Behavior
 
 When **auto-tuning** is enabled, the library uses one of the supported methods (e.g., Ziegler-Nichols, Cohen-Coon, IMC, Tyreus-Luyben, or Lambda Tuning) to compute optimal gains. These gains are applied automatically after tuning completes.
@@ -181,6 +193,24 @@ When **auto-tuning** is enabled, the library uses one of the supported methods (
 
 - Ensure the system can oscillate safely during the tuning process.
 - Adjust tuning duration and output limits to match your system's dynamics.
+
+### Tuning Timeout
+
+If the process never oscillates (disconnected or failed sensor, wrong control direction, unreachable setpoint), the relay output stays on. Set a timeout to stop this. It is disabled by default because a suitable value depends on the process:
+
+```cpp
+pid.setTuningTimeout(600.0f); // Abort after 10 minutes
+pid.setOperationalMode(OperationalMode::Tune);
+
+// In the control loop, after pid.update(currentInput):
+if (pid.hasTuningTimedOut()) {
+    // Output is off, mode is Manual, previous gains are kept
+}
+```
+
+On timeout the output becomes zero (or the limit nearest to zero if the range does not include it), the mode changes to **Manual** at that output, replacing any value set with `setManualOutput()`, and the previous gains are kept. The controller stays there until you select another mode; for cooling systems select **Reverse**, not **Normal**. The flag is cleared when `Tune` is selected again.
+
+The timeout is checked inside `update()`, so it does not replace independent over-temperature protection.
 
 ---
 
@@ -213,6 +243,13 @@ pid.setOperationalMode(OperationalMode::Reverse);
 - When `input > setpoint`: Error is **positive** → Cooling activated (positive output)
 - When `input < setpoint`: Error is **negative** → Cooling deactivated
 - When `input = setpoint`: Error is **zero** → Cooling deactivated
+
+To auto-tune a cooling system, select `Reverse` first and then `Tune`. The relay then drives the process in the cooling direction and the controller returns to `Reverse` when tuning completes:
+
+```cpp
+pid.setOperationalMode(OperationalMode::Reverse);
+pid.setOperationalMode(OperationalMode::Tune);
+```
 
 **Example:** Temperature control at 12°C
 - Temp = 15.0°C: Error = 15-12 = +3 → **COOLING ON**
@@ -549,5 +586,7 @@ void loop() {
 | `setOscillationMode(OscillationMode)` | Sets the oscillation mode for auto-tuning.            |
 | `setOscillationSteps(int steps)`      | Sets the number of oscillation steps for auto-tuning. |
 | `setLambda(float lambda)`             | Sets the lambda parameter for IMC and Lambda Tuning.  |
+| `setTuningTimeout(float seconds)`     | Aborts auto-tuning after this time (0 = disabled).    |
+| `hasTuningTimedOut()`                 | True if the last tuning run was aborted by timeout.   |
 
 ---
