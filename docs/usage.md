@@ -173,6 +173,18 @@ This prints the current PID parameters to the Serial Monitor.
 
 ---
 
+## Invalid Measurements
+
+In **Normal**, **Reverse** and **Auto** modes, `NaN` and infinite measurements are ignored so that they cannot corrupt the controller:
+
+- Up to 1 second: the last output is held.
+- From 1 second: the output is switched off (zero, or the limit nearest to zero if the range does not include it).
+- The next valid measurement resumes control with the integral term kept.
+
+Make sure that "output off" is a safe state for your process, and raise an alarm in your own code if a sensor fails permanently. A sensor that fails with a plausible number (for example 0 or full scale) cannot be detected this way. In **Tune** mode, use `setTuningTimeout()`.
+
+---
+
 ## Auto-Tuning Behavior
 
 When **auto-tuning** is enabled, the library uses one of the supported methods (e.g., Ziegler-Nichols, Cohen-Coon, IMC, Tyreus-Luyben, or Lambda Tuning) to compute optimal gains. These gains are applied automatically after tuning completes.

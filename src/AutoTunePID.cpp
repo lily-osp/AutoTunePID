@@ -35,6 +35,7 @@ AutoTunePID::AutoTunePID(float minOutput, float maxOutput, TuningMethod method)
     , _derivative(0.0f)
     , _output(0.0f)
     , _input(0.0f)
+    , _invalidInputTime(0.0f)
     , _antiWindupEnabled(true)
     , _integralWindupThreshold(0.8f * fabsf(maxOutput - minOutput))
     , _lastUpdate(0U)
@@ -264,8 +265,16 @@ void AutoTunePID::update(float currentInput)
 void AutoTunePID::update(float currentInput, float dt)
 {
     // Guard against division by zero in derivative calculation
-    if (dt < 0.001f) {
+    if (!isfinite(dt) || (dt < 0.001f)) {
         dt = 0.001f;  // Minimum 1ms delta
+    }
+
+    // A single NaN/Inf measurement would otherwise stay in the integral forever
+    const bool closedLoop = (_operationalMode == OperationalMode::Normal)
+        || (_operationalMode == OperationalMode::Reverse) || (_operationalMode == OperationalMode::Auto);
+    if (closedLoop && !isfinite(currentInput)) {
+        handleInvalidInput(dt);
+        return;
     }
 
     // Apply input filtering if enabled
@@ -305,13 +314,18 @@ void AutoTunePID::update(float currentInput, float dt)
         return;
     } else {
         // Normal, Reverse, or Auto PID modes
+        // The last valid sample may be older than dt; it is not finite if the very first
+        // measurement was invalid.
+        const float inputRate = isfinite(_previousInput) ? ((_input - _previousInput) / (dt + _invalidInputTime)) : 0.0f;
+        _invalidInputTime = 0.0f;
+
         if (_operationalMode == OperationalMode::Reverse || (_operationalMode == OperationalMode::Auto && _reverseMode)) {
             _error = _input - _setpoint;
             // d(error)/dt = +d(input)/dt when the error is input - setpoint
-            _derivative = (_input - _previousInput) / dt;
+            _derivative = inputRate;
         } else {
             _error = _setpoint - _input;
-            _derivative = -(_input - _previousInput) / dt;
+            _derivative = -inputRate;
         }
         // Differentiating the measurement (not the error) prevents derivative kick
         // on setpoint changes.
@@ -348,14 +362,31 @@ void AutoTunePID::update(float currentInput, float dt)
     _previousOutput = _output;
 }
 
-/** @brief Stops a tuning run that did not complete in time; gains are left untouched. */
-void AutoTunePID::abortAutoTune()
+/** @brief Keeps an invalid measurement out of the controller state. */
+void AutoTunePID::handleInvalidInput(float dt)
+{
+    // Bridge short dropouts with the last output, but never drive a process blindly
+    _invalidInputTime += dt;
+    if (_invalidInputTime >= kInvalidInputHold) {
+        switchOutputOff();
+    }
+}
+
+/** @brief Switches the output off immediately, bypassing output filter and slew limit. */
+void AutoTunePID::switchOutputOff()
 {
     // "Off" is zero. For ranges without zero it is the nearest limit; for bipolar ranges
     // the minimum would be full reverse power, not off.
     _output = constrain(0.0f, _minOutput, _maxOutput);
-    _manualOutput = (100.0f * (_output - _minOutput)) / (_maxOutput - _minOutput);
     _previousOutput = _output;
+    _outputFilteredValue = _output;
+}
+
+/** @brief Stops a tuning run that did not complete in time; gains are left untouched. */
+void AutoTunePID::abortAutoTune()
+{
+    switchOutputOff();
+    _manualOutput = (100.0f * (_output - _minOutput)) / (_maxOutput - _minOutput);
     _tuningTimedOut = true;
     _tuneInProgress = false;
     _operationalMode = OperationalMode::Manual;

@@ -196,6 +196,9 @@ public:
 
     /**
      * @brief Main processing loop for the PID controller (Standard internal timing).
+     * @details Normal, Reverse and Auto modes ignore NaN/Inf measurements: the last output is
+     *          held for up to 1 s, then switched off (zero, or the limit nearest to zero).
+     *          Control resumes with the next valid measurement.
      * @param currentInput The latest process measurement.
      */
     void update(float currentInput);
@@ -232,6 +235,8 @@ private:
     // PID Internal Computation
     void computePID();
     void applyAntiWindup(float previousIntegral);
+    void handleInvalidInput(float dt);
+    void switchOutputOff();
     float computeFilteredValue(float input, float& filteredValue, float alpha) const;
 
     // Auto-tuning Internal Methods
@@ -272,6 +277,7 @@ private:
     float _derivative;    /**< Current derivative term */
     float _output;        /**< Final computed output */
     float _input;         /**< Last process measurement */
+    float _invalidInputTime; /**< Seconds since the last valid measurement */
 
     // Safety and Filtering
     bool _antiWindupEnabled;        /**< Flag for anti-windup status */
@@ -313,6 +319,7 @@ private:
 
     // Constants
     static constexpr float kPi = 3.14159265f; /**< PI constant for calculations */
+    static constexpr float kInvalidInputHold = 1.0f; /**< Seconds to hold the output without a valid input */
 };
 
 } // namespace atp

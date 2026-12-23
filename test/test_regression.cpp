@@ -418,6 +418,94 @@ void testTuningTimeout()
     }
 }
 
+void testInvalidInput()
+{
+    section("[7] NaN/Inf measurements");
+    for (float bad : { NAN, INFINITY, -INFINITY }) {
+        for (bool filter : { false, true }) {
+            AutoTunePID pid(0.0f, 255.0f);
+            pid.setManualGains(2.0f, 0.05f, 5.0f);
+            pid.setSetpoint(100.0f);
+            if (filter) { pid.enableInputFilter(0.5f); }
+            Plant plant(1.0, 10.0, 2);
+            for (int i = 0; i < 3000; ++i) { tick(pid, plant); }
+            const double before = pid.getOutput();
+            pid.update(bad, 0.1f);
+            near("one bad sample: output held", pid.getOutput(), before, 0.0);
+            pid.update(static_cast<float>(plant.y()), 0.1f);
+            near("next good sample: control continues", pid.getOutput(), before, 0.1);
+            near("still regulates", meanTail(pid, plant), 100.0, 0.5);
+        }
+    }
+    for (bool reverse : { false, true }) {
+        AutoTunePID pid(0.0f, 255.0f);
+        pid.setManualGains(2.0f, 0.0f, 0.0f);
+        pid.setSetpoint(reverse ? 20.0f : 60.0f);
+        if (reverse) { pid.setOperationalMode(OperationalMode::Reverse); }
+        pid.enableOutputFilter(0.5f);
+        pid.setOutputSlewRate(1000.0f);
+        for (int i = 0; i < 100; ++i) { pid.update(40.0f, 0.1f); }
+        near("before sensor failure", pid.getOutput(), 40.0, 0.01);
+        for (int i = 0; i < 8; ++i) { pid.update(NAN, 0.1f); }
+        near("0.8 s without sensor: held", pid.getOutput(), 40.0, 0.01);
+        for (int i = 0; i < 3; ++i) { pid.update(NAN, 0.1f); }
+        near("1.1 s without sensor: off at once", pid.getOutput(), 0.0, 0.0);
+        for (int i = 0; i < 1000; ++i) { pid.update(NAN, 0.1f); }
+        near("stays off", pid.getOutput(), 0.0, 0.0);
+        pid.update(40.0f, 0.1f);
+        near("sensor back: output filter restarts from off", pid.getOutput(), 20.0, 0.01);
+        for (int i = 0; i < 100; ++i) { pid.update(40.0f, 0.1f); }
+        near("recovers by itself", pid.getOutput(), 40.0, 0.01);
+        for (int i = 0; i < 8; ++i) { pid.update(NAN, 0.1f); }
+        near("next dropout gets a full hold time again", pid.getOutput(), 40.0, 0.01);
+    }
+    {
+        // Input rises steadily at 10/s; the D term must not see the gap as a jump.
+        AutoTunePID pid(-1000.0f, 1000.0f);
+        pid.setManualGains(0.0f, 0.0f, 2.0f);
+        pid.update(0.0f, 0.1f);
+        pid.update(1.0f, 0.1f);
+        for (int i = 0; i < 4; ++i) { pid.update(NAN, 0.1f); }
+        pid.update(6.0f, 0.1f);
+        near("D term after a 4-sample gap", pid.getOutput(), -20.0, 0.01);
+        pid.update(7.0f, 0.1f);
+        near("D term one sample later", pid.getOutput(), -20.0, 0.01);
+    }
+    {
+        // Very first measurement invalid (sensor still starting), standard update().
+        AutoTunePID pid(-1000.0f, 1000.0f);
+        pid.setManualGains(1.0f, 0.0f, 2.0f);
+        pid.setSetpoint(100.0f);
+        pid.update(NAN);
+        g_simMillis += 100U;
+        pid.update(80.0f);
+        near("first measurement NaN: no NaN, no D kick", pid.getOutput(), 20.0, 0.01);
+    }
+    {
+        AutoTunePID pid(-100.0f, 100.0f);
+        pid.setManualGains(1.0f, 0.0f, 0.0f);
+        pid.setSetpoint(50.0f);
+        pid.update(0.0f, 0.1f);
+        pid.update(NAN, 5.0f);
+        near("range -100..100, 5 s gap: off is 0", pid.getOutput(), 0.0, 0.0);
+    }
+    {
+        AutoTunePID pid(0.0f, 100.0f);
+        pid.setManualOutput(75.0f);
+        pid.setOperationalMode(OperationalMode::Manual);
+        for (int i = 0; i < 50; ++i) { pid.update(NAN, 0.1f); }
+        near("Manual mode does not depend on the sensor", pid.getOutput(), 75.0, 0.0);
+    }
+    {
+        AutoTunePID pid(0.0f, 100.0f);
+        pid.setManualGains(1.0f, 1.0f, 0.0f);
+        pid.setSetpoint(50.0f);
+        pid.update(40.0f, NAN);
+        pid.update(40.0f, 0.1f);
+        near("NaN dt does not corrupt the integral", pid.getOutput(), 11.0, 0.02);
+    }
+}
+
 } // namespace
 
 int main()
@@ -428,6 +516,7 @@ int main()
     testInputFilterRange();
     testAntiWindup();
     testTuningTimeout();
+    testInvalidInput();
     std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
