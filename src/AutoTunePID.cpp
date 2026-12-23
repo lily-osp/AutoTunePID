@@ -48,6 +48,9 @@ AutoTunePID::AutoTunePID(float minOutput, float maxOutput, TuningMethod method)
     , _halfCycleCount(0)
     , _lastCrossingTime(0U)
     , _peakAmplitudeSum(0.0f)
+    , _tuneStartTime(0U)
+    , _tuningTimeout(0U)
+    , _tuningTimedOut(false)
     , _processTimeConstant(0.0f)
     , _deadTime(0.0f)
     , _integralTime(0.0f)
@@ -145,6 +148,8 @@ void AutoTunePID::setOperationalMode(OperationalMode mode)
         _minInput = FLT_MAX;
         _oscillationPeriod = 0.0f;
         _ultimateGain = 0.0f;
+        _tuneStartTime = millis();
+        _tuningTimedOut = false;
     } else {
         _tuneInProgress = false;
     }
@@ -216,6 +221,20 @@ void AutoTunePID::setTuningHysteresis(float hysteresis)
     }
 }
 
+/** @brief Limits how long auto-tuning may run. */
+void AutoTunePID::setTuningTimeout(float seconds)
+{
+    if (seconds >= 0.0f && isfinite(seconds)) {
+        // Keep the conversion to milliseconds inside uint32_t (about 46 days)
+        const float limited = constrain(seconds, 0.0f, 4.0e6f);
+        _tuningTimeout = static_cast<uint32_t>(limited * 1000.0f);
+        // A tiny positive value must not turn into "disabled"
+        if ((_tuningTimeout == 0U) && (seconds > 0.0f)) {
+            _tuningTimeout = 1U;
+        }
+    }
+}
+
 /** @brief Main update loop with strict timing. */
 void AutoTunePID::update(float currentInput)
 {
@@ -257,6 +276,11 @@ void AutoTunePID::update(float currentInput, float dt)
 
     // Handle different operational modes
     if (_operationalMode == OperationalMode::Tune) {
+        // Unsigned subtraction stays correct across millis() rollover
+        if ((_tuningTimeout > 0U) && ((millis() - _tuneStartTime) >= _tuningTimeout)) {
+            abortAutoTune();
+            return; // Bypass output filter and slew limit: switch off immediately
+        }
         performAutoTune(currentInput);
     } else if (_operationalMode == OperationalMode::Manual) {
         // High-precision float-based formula for Manual mode
@@ -322,6 +346,19 @@ void AutoTunePID::update(float currentInput, float dt)
     
     // Store final output for the next cycle
     _previousOutput = _output;
+}
+
+/** @brief Stops a tuning run that did not complete in time; gains are left untouched. */
+void AutoTunePID::abortAutoTune()
+{
+    // "Off" is zero. For ranges without zero it is the nearest limit; for bipolar ranges
+    // the minimum would be full reverse power, not off.
+    _output = constrain(0.0f, _minOutput, _maxOutput);
+    _manualOutput = (100.0f * (_output - _minOutput)) / (_maxOutput - _minOutput);
+    _previousOutput = _output;
+    _tuningTimedOut = true;
+    _tuneInProgress = false;
+    _operationalMode = OperationalMode::Manual;
 }
 
 /** @brief Internal auto-tune relay logic. */

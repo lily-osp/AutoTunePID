@@ -182,6 +182,24 @@ When **auto-tuning** is enabled, the library uses one of the supported methods (
 - Ensure the system can oscillate safely during the tuning process.
 - Adjust tuning duration and output limits to match your system's dynamics.
 
+### Tuning Timeout
+
+If the process never oscillates (disconnected or failed sensor, wrong control direction, unreachable setpoint), the relay output stays on. Set a timeout to stop this. It is disabled by default because a suitable value depends on the process:
+
+```cpp
+pid.setTuningTimeout(600.0f); // Abort after 10 minutes
+pid.setOperationalMode(OperationalMode::Tune);
+
+// In the control loop, after pid.update(currentInput):
+if (pid.hasTuningTimedOut()) {
+    // Output is off, mode is Manual, previous gains are kept
+}
+```
+
+On timeout the output becomes zero (or the limit nearest to zero if the range does not include it), the mode changes to **Manual** at that output, replacing any value set with `setManualOutput()`, and the previous gains are kept. The controller stays there until you select another mode; for cooling systems select **Reverse**, not **Normal**. The flag is cleared when `Tune` is selected again.
+
+The timeout is checked inside `update()`, so it does not replace independent over-temperature protection.
+
 ---
 
 ## Operational Modes
@@ -556,5 +574,7 @@ void loop() {
 | `setOscillationMode(OscillationMode)` | Sets the oscillation mode for auto-tuning.            |
 | `setOscillationSteps(int steps)`      | Sets the number of oscillation steps for auto-tuning. |
 | `setLambda(float lambda)`             | Sets the lambda parameter for IMC and Lambda Tuning.  |
+| `setTuningTimeout(float seconds)`     | Aborts auto-tuning after this time (0 = disabled).    |
+| `hasTuningTimedOut()`                 | True if the last tuning run was aborted by timeout.   |
 
 ---

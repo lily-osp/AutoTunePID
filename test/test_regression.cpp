@@ -320,6 +320,104 @@ void testAntiWindup()
     }
 }
 
+void testTuningTimeout()
+{
+    section("[6] tuning timeout");
+    // Input never moves: without a timeout the relay stays on for good.
+    // Returns the time at which tuning ended, or -1 after 'limit' seconds.
+    auto stuck = [](AutoTunePID& pid, float input, double limit) {
+        for (int i = 1; i <= static_cast<int>(limit * 10.0); ++i) {
+            g_simMillis += 100U;
+            pid.update(input, 0.1f);
+            if (pid.getOperationalMode() != OperationalMode::Tune) { return 0.1 * i; }
+        }
+        return -1.0;
+    };
+    auto isManual = [](const AutoTunePID& pid) { return pid.getOperationalMode() == OperationalMode::Manual; };
+    {
+        AutoTunePID pid(0.0f, 255.0f);
+        pid.setManualGains(1.0f, 2.0f, 3.0f);
+        pid.setManualOutput(80.0f);
+        pid.enableOutputFilter(0.1f);
+        pid.setOutputSlewRate(1.0f);
+        pid.setSetpoint(100.0f);
+        pid.setTuningTimeout(60.0f);
+        pid.setOperationalMode(OperationalMode::Tune);
+        pid.update(20.0f, 0.1f);
+        near("relay on before the timeout", pid.getOutput(), 255.0, 0.0);
+        near("aborts at 60 s", stuck(pid, 20.0f, 120.0), 60.0, 0.11);
+        near("output off at once despite filter and slew limit", pid.getOutput(), 0.0, 0.0);
+        near("mode is Manual", isManual(pid), 1.0, 0.0);
+        near("flag is set", pid.hasTuningTimedOut(), 1.0, 0.0);
+        near("Kp kept", pid.getKp(), 1.0, 0.0);
+        near("Ki kept", pid.getKi(), 2.0, 0.0);
+        near("Kd kept", pid.getKd(), 3.0, 0.0);
+        for (int i = 0; i < 100; ++i) { pid.update(20.0f, 0.1f); }
+        near("output stays off", pid.getOutput(), 0.0, 0.0);
+        pid.setOperationalMode(OperationalMode::Tune);
+        near("flag cleared when tuning restarts", pid.hasTuningTimedOut(), 0.0, 0.0);
+        near("second run gets the full time", stuck(pid, 20.0f, 120.0), 60.0, 0.11);
+    }
+    {
+        AutoTunePID pid(0.0f, 255.0f);
+        pid.setSetpoint(100.0f);
+        pid.setTuningTimeout(60.0f);
+        pid.setOperationalMode(OperationalMode::Tune);
+        near("failed sensor (NaN) also times out", stuck(pid, NAN, 120.0), 60.0, 0.11);
+        near("NaN: output off", pid.getOutput(), 0.0, 0.0);
+    }
+    {
+        AutoTunePID pid(-100.0f, 100.0f);
+        pid.setSetpoint(100.0f);
+        pid.setTuningTimeout(60.0f);
+        pid.setOperationalMode(OperationalMode::Tune);
+        stuck(pid, 20.0f, 120.0);
+        near("range -100..100: off is 0, not full reverse", pid.getOutput(), 0.0, 1e-4);
+        pid.update(20.0f, 0.1f);
+        near("range -100..100: still 0 in Manual", pid.getOutput(), 0.0, 1e-4);
+    }
+    {
+        AutoTunePID pid(100.0f, 200.0f);
+        pid.setSetpoint(100.0f);
+        pid.setTuningTimeout(60.0f);
+        pid.setOperationalMode(OperationalMode::Tune);
+        stuck(pid, 20.0f, 120.0);
+        pid.update(20.0f, 0.1f);
+        near("range 100..200: nearest limit", pid.getOutput(), 100.0, 0.0);
+    }
+    {
+        const uint32_t saved = g_simMillis;
+        g_simMillis = 0xFFFFFFFFU - 30000U;
+        AutoTunePID pid(0.0f, 255.0f);
+        pid.setSetpoint(100.0f);
+        pid.setTuningTimeout(60.0f);
+        pid.setOperationalMode(OperationalMode::Tune);
+        near("millis() rollover: still 60 s", stuck(pid, 20.0f, 120.0), 60.0, 0.11);
+        g_simMillis = saved;
+    }
+    {
+        AutoTunePID pid(0.0f, 255.0f);
+        pid.setSetpoint(100.0f);
+        pid.setOperationalMode(OperationalMode::Tune);
+        near("disabled by default: still tuning after 2 h", stuck(pid, 20.0f, 7200.0), -1.0, 0.0);
+    }
+    {
+        // A run that completes in time is unaffected.
+        AutoTunePID with(0.0f, 255.0f), without(0.0f, 255.0f);
+        Plant a(1.0, 10.0, 3), b(1.0, 10.0, 3);
+        with.setTuningTimeout(1000.0f);
+        for (AutoTunePID* pid : { &with, &without }) {
+            pid->setSetpoint(127.5f);
+            pid->setOperationalMode(OperationalMode::Tune);
+        }
+        tune(with, a);
+        tune(without, b);
+        near("completed run: same Kp as without timeout", with.getKp(), without.getKp(), 0.0);
+        near("completed run: mode is Normal", with.getOperationalMode() == OperationalMode::Normal, 1.0, 0.0);
+        near("completed run: flag not set", with.hasTuningTimedOut(), 0.0, 0.0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -329,6 +427,7 @@ int main()
     testCoolingTune();
     testInputFilterRange();
     testAntiWindup();
+    testTuningTimeout();
     std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

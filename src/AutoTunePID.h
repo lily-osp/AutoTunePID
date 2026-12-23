@@ -181,6 +181,17 @@ public:
      */
     void setTuningHysteresis(float hysteresis);
 
+    /**
+     * @brief Limits how long auto-tuning may run.
+     * @details If tuning has not completed in time it is aborted: the output is switched off
+     *          (zero, or the limit nearest to zero), the controller goes to Manual mode at that
+     *          output, the previous gains are kept and hasTuningTimedOut() returns true.
+     *          Time is measured with millis() from setOperationalMode(Tune) and is only checked
+     *          inside update(), so this does not replace independent over-temperature protection.
+     * @param seconds Maximum tuning time in seconds. 0 disables the timeout (default).
+     */
+    void setTuningTimeout(float seconds);
+
     // --- Runtime Methods ---
 
     /**
@@ -212,6 +223,8 @@ public:
     float getSetpoint() const { return _setpoint; }
     /** @return Current operational mode. */
     OperationalMode getOperationalMode() const { return _operationalMode; }
+    /** @return True if the most recent auto-tuning run was aborted by the timeout. */
+    bool hasTuningTimedOut() const { return _tuningTimedOut; }
     /** @return Current lambda parameter. */
     float getLambda() const { return _lambda; }
 
@@ -223,6 +236,7 @@ private:
 
     // Auto-tuning Internal Methods
     void performAutoTune(float currentInput);
+    void abortAutoTune();
     void calculateZieglerNicholsGains();
     void calculateCohenCoonGains();
     void calculateIMCGains();
@@ -277,6 +291,9 @@ private:
     int32_t _halfCycleCount;    /**< Counter for setpoint crossings */
     uint32_t _lastCrossingTime; /**< Timestamp of last crossing */
     float _peakAmplitudeSum;    /**< Sum of amplitudes for averaging */
+    uint32_t _tuneStartTime;    /**< Millis() when Tune mode was entered */
+    uint32_t _tuningTimeout;    /**< Maximum tuning time in ms (0 = disabled) */
+    bool _tuningTimedOut;       /**< Last tuning run was aborted by the timeout */
 
     // Derived Process Parameters
     float _processTimeConstant; /**< Estimated system time constant (T) */
